@@ -70,9 +70,22 @@ async function handleCard(event) {
     }
     if (!shareUrl && !noteId) return J({ ok: false, error: "缺少参数" });
 
+    // 短链只有 shareUrl 时先解析出 noteId（PGY 接口只吃 note_id）
+    if (!noteId && shareUrl) {
+      try {
+        noteId = await resolveNoteId(shareUrl);
+      } catch (e) {}
+    }
+
     var note = null;
-    // 优先 TikHub（直连小红书已被风控拦截，先试只会白等数秒）
-    if (API_KEY) {
+    // 优先 PGY（app_v2 端点已失效，直连也被风控）
+    if (API_KEY && noteId) {
+      try {
+        note = await fetchPgyNote(noteId);
+      } catch (e) {}
+    }
+    // 兜底：旧的 app_v2（当前大面积 400，保留以防恢复）
+    if (!note && API_KEY) {
       try {
         note = await fetchTikHubImage(noteId, shareUrl || shareText);
       } catch (e) {}
@@ -91,7 +104,9 @@ async function handleCard(event) {
     var rid = note.noteId || noteId;
     if (rid && fetchCommentFlag && API_KEY) {
       try {
-        var cmts = await fetchComments(rid, commentCount, commentSort);
+        var cmts = await fetchPgyComments(rid, commentCount);
+        if (!cmts || cmts.length === 0)
+          cmts = await fetchComments(rid, commentCount, commentSort);
         if (cmts && cmts.length > 0) note.comments = cmts;
       } catch (e) {}
     }
@@ -345,6 +360,135 @@ function parsePage(html, noteId, finalUrl) {
     videoUrl: videoUrl,
     url: finalUrl || "https://www.xiaohongshu.com/explore/" + noteId,
   };
+}
+
+async function resolveNoteId(shareUrl) {
+  if (!shareUrl) return "";
+  var direct = String(shareUrl).match(
+    /xiaohongshu\.com\/(?:explore|discovery\/item)\/([0-9a-f]{16,})/
+  );
+  if (direct) return direct[1];
+  try {
+    var r = await fetch(shareUrl, {
+      redirect: "manual",
+      headers: { "User-Agent": UA },
+    });
+    var loc = r.headers.get("location") || "";
+    var m1 = loc.match(/([0-9a-f]{24})/);
+    if (m1) return m1[1];
+    if (r.status === 200) {
+      var t = await r.text();
+      var m2 = t.match(
+        /xiaohongshu\.com\/(?:explore|discovery\/item)\/([0-9a-f]{16,})/
+      );
+      if (m2) return m2[1];
+    }
+  } catch (e) {}
+  return "";
+}
+
+async function fetchPgyNote(noteId) {
+  var r = await fetch(
+    "https://api.tikhub.dev/api/v1/xiaohongshu/pgy/get_note_detail",
+    {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + API_KEY,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ note_id: noteId }),
+    }
+  );
+  var d = await r.json();
+  var n = d && d.data && d.data.data;
+  if (!d || d.code !== 200 || !n)
+    throw new Error((d && d.message) || "PGY 笔记接口失败");
+
+  var rawDesc = n.content || "";
+  var imgs = (n.imagesList || [])
+    .map(function (i) {
+      return i.url || i.original || "";
+    })
+    .filter(Boolean);
+
+  var videoUrl = null;
+  if (n.videoInfo) {
+    var vi = n.videoInfo;
+    videoUrl = vi.videoUrl || vi.url || null;
+    if (!videoUrl) {
+      var js = JSON.stringify(vi).replace(/\\u002F/g, "/");
+      var vm = js.match(/"(https?:[^"]+\.mp4[^"]*)"/);
+      if (vm) videoUrl = vm[1];
+    }
+    if (videoUrl && videoUrl.indexOf("http://") === 0)
+      videoUrl = "https://" + videoUrl.slice(7);
+  }
+
+  return {
+    _source: "pgy",
+    noteId: n.noteId || noteId,
+    title: extractTitle(n.title, rawDesc),
+    author: (n.userInfo && n.userInfo.nickName) || n.name || "",
+    desc: rawDesc.replace(/\[话题\]/g, "").trim(),
+    images: imgs,
+    imageCount: imgs.length,
+    likedCount: n.likeNum || 0,
+    commentCount: n.cmtNum || 0,
+    collectedCount: n.favNum || 0,
+    comments: [],
+    tags: [],
+    type: videoUrl ? "video" : n.type === 2 ? "video" : "normal",
+    videoUrl: videoUrl,
+    url:
+      n.noteLink || "https://www.xiaohongshu.com/explore/" + (n.noteId || noteId),
+  };
+}
+
+async function fetchPgyComments(noteId, count) {
+  var r = await fetch(
+    "https://api.tikhub.dev/api/v1/xiaohongshu/pgy/get_note_comments",
+    {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + API_KEY,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ note_id: noteId }),
+    }
+  );
+  var d = await r.json();
+  var arr = d && d.data && d.data.data;
+  if (!Array.isArray(arr)) return [];
+  var limit = count || 10;
+  var out = [];
+  function who(bundle, c) {
+    var um = (bundle && bundle.userMap) || {};
+    var hit = um[String(c.userIdStr || c.userId)] || {};
+    return hit.userNickName || hit.nickName || "匿名";
+  }
+  for (var i = 0; i < arr.length && out.length < limit; i++) {
+    var x = arr[i];
+    var c = x.comment || x;
+    if (c.content)
+      out.push({
+        user: who(x, c),
+        content: c.content,
+        ipLocation: "",
+        likeCount: c.likeCount || 0,
+      });
+    var subs = x.l1L2Comments || [];
+    for (var j = 0; j < subs.length && out.length < limit; j++) {
+      var sc = subs[j].comment || subs[j];
+      if (sc.content)
+        out.push({
+          user: who(x, sc) + "（回复）",
+          content: sc.content,
+          ipLocation: "",
+          likeCount: sc.likeCount || 0,
+        });
+    }
+  }
+  return out;
 }
 
 async function fetchTikHubImage(noteId, shareText) {
