@@ -56,6 +56,7 @@ async function handleCard(event) {
     var noteId = b.noteId || "";
     var shareText = b.shareText || "";
     var shareUrl = "";
+    var xsecToken = b.xsecToken || "";
     var commentCount = b.commentCount || 10;
     var commentSort = b.commentSort || "latest_v2";
     var fetchCommentFlag = b.fetchComments !== false;
@@ -69,6 +70,10 @@ async function handleCard(event) {
       if (m2) noteId = m2[2];
     }
     if (!shareUrl && !noteId) return J({ ok: false, error: "缺少参数" });
+    if (!xsecToken) {
+      var tm = String(shareUrl || shareText).match(/xsec_token=([A-Za-z0-9_\-%=]+)/);
+      if (tm) xsecToken = decodeURIComponent(tm[1]);
+    }
 
     // 短链只有 shareUrl 时先解析出 noteId（PGY 接口只吃 note_id）
     if (!noteId && shareUrl) {
@@ -112,7 +117,7 @@ async function handleCard(event) {
     }
     if (rid && API_KEY && !note.likedCount && !note.collectedCount) {
       try {
-        await fillInteractCounts(note, rid);
+        await fillInteractCounts(note, rid, xsecToken);
       } catch (e) {}
     }
     if (note.type === "video" && !note.videoUrl && rid && API_KEY) {
@@ -412,108 +417,45 @@ function pickNum(obj, keys) {
   return null;
 }
 
-async function fetchAppV2Interact(userId, noteId) {
-  var cursor = "";
-  for (var page = 0; page < 3; page++) {
-    var u =
-      "https://api.tikhub.io/api/v1/xiaohongshu/app_v2/get_user_posted_notes?user_id=" +
-      encodeURIComponent(userId) +
-      (cursor ? "&cursor=" + encodeURIComponent(cursor) : "");
-    var r = await fetch(u, { headers: { Authorization: "Bearer " + API_KEY } });
-    if (!r.ok) throw new Error("posted_notes HTTP " + r.status);
-    var d = await r.json();
-    var dd = d && d.data && d.data.data;
-    var notes = (dd && (dd.notes || dd.items)) || [];
-    for (var i = 0; i < notes.length; i++) {
-      var n = notes[i] || {};
-      var id = n.note_id || n.id || n.noteId;
-      if (String(id) !== String(noteId)) continue;
-      var it = n.interact_info || n.interactInfo || {};
-      var liked = pickNum(it, ["liked_count", "likedCount"]) ?? pickNum(n, ["liked_count", "likedCount"]);
-      var coll = pickNum(it, ["collected_count", "collectedCount"]) ?? pickNum(n, ["collected_count", "collectedCount"]);
-      var cmt = pickNum(it, ["comment_count", "commentCount"]) ?? pickNum(n, ["comment_count", "commentCount"]);
-      if (liked === null && coll === null && cmt === null) return null;
-      return { likedCount: liked, collectedCount: coll, commentCount: cmt, source: "app_v2" };
-    }
-    var last = notes.length ? notes[notes.length - 1] || {} : null;
-    cursor = (last && (last.cursor || last.note_id)) || "";
-    if (!cursor) break;
-  }
-  return null;
+async function fetchWebV3Detail(noteId, xsecToken) {
+  var u =
+    "https://api.tikhub.io/api/v1/xiaohongshu/web_v3/fetch_note_detail?note_id=" +
+    encodeURIComponent(noteId) +
+    "&xsec_token=" +
+    encodeURIComponent(xsecToken);
+  var r = await fetch(u, { headers: { Authorization: "Bearer " + API_KEY } });
+  if (!r.ok) throw new Error("web_v3 HTTP " + r.status);
+  var d = await r.json();
+  var data = (d && d.data) || null;
+  if (!data) return null;
+  var info = data.interact_info || data.interactInfo || (data.note && (data.note.interact_info || data.note.interactInfo)) || null;
+  if (!info) return null;
+  return {
+    likedCount: pickNum(info, ["liked_count", "likedCount"]),
+    collectedCount: pickNum(info, ["collected_count", "collectedCount"]),
+    commentCount: pickNum(info, ["comment_count", "commentCount"]),
+    source: "web_v3",
+  };
 }
 
-async function fetchPgyBloggerInteract(userId, noteId) {
-  for (var page = 1; page <= 4; page++) {
-    var r = await fetch(
-      "https://api.tikhub.io/api/v1/xiaohongshu/pgy/get_blogger_notes",
-      {
-        method: "POST",
-        headers: {
-          Authorization: "Bearer " + API_KEY,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ user_id: userId, page_number: page, page_size: 8 }),
-      }
-    );
-    if (!r.ok) throw new Error("blogger_notes HTTP " + r.status);
-    var d = await r.json();
-    var dd = d && d.data && d.data.data;
-    var list = (dd && (dd.noteList || dd.list || dd.notes)) || [];
-    if (!list.length) break;
-    for (var i = 0; i < list.length; i++) {
-      var item = list[i] || {};
-      var info = item.noteInfo || item;
-      var id = info.noteId || info.note_id || info.id;
-      if (String(id) !== String(noteId)) continue;
-      // 蒲公英只给「收藏」和「互动总数」，没有点赞/评论分项，这里只补能确定的。
-      var fav = pickNum(info, ["favNum", "fav_num", "collectedCount"]);
-      return { likedCount: null, collectedCount: fav, commentCount: null, engageNum: pickNum(info, ["engageNum", "engage_num"]), source: "pgy_blogger" };
-    }
+// pgy 的笔记详情不带点赞/收藏/评论。要补只能走 web_v3，而它必须要分享链接里的 xsec_token。
+// 没有 token 就直接放弃——不拿会计费的接口去盲试（pgy 博主笔记空结果同样扣费）。
+async function fillInteractCounts(note, noteId, xsecToken) {
+  if (!xsecToken) {
+    note._countsError = "无 xsec_token，跳过互动数补全";
+    return null;
   }
-  return null;
-}
-
-async function fillInteractCounts(note, noteId) {
-  var userId = note.userId || "";
-  if (!userId) return null;
   var res = null;
-  var errs = [];
-  // 先走直连网页（免费，parsePage 本来就解 interactInfo）
   try {
-    var direct = await fetchDirect(noteId, "");
-    if (direct && (direct.likedCount || direct.collectedCount || direct.commentCount)) {
-      res = {
-        likedCount: direct.likedCount,
-        collectedCount: direct.collectedCount,
-        commentCount: direct.commentCount,
-        source: "direct",
-      };
-    } else {
-      errs.push("direct: 无互动数");
-    }
+    res = await fetchWebV3Detail(noteId, xsecToken);
+    if (!res) note._countsError = "web_v3: 无 interact_info";
   } catch (e) {
-    errs.push("direct: " + (e && e.message));
+    note._countsError = "web_v3: " + (e && e.message);
   }
-  if (!res) try {
-    res = await fetchAppV2Interact(userId, noteId);
-    if (!res) errs.push("app_v2: 未命中");
-  } catch (e) {
-    errs.push("app_v2: " + (e && e.message));
-  }
-  if (!res) {
-    try {
-      res = await fetchPgyBloggerInteract(userId, noteId);
-      if (!res) errs.push("pgy_blogger: 未命中");
-    } catch (e) {
-      errs.push("pgy_blogger: " + (e && e.message));
-    }
-  }
-  note._countsError = errs.join(" | ");
   if (!res) return null;
   if (res.likedCount !== null && res.likedCount !== undefined) note.likedCount = res.likedCount;
   if (res.collectedCount !== null && res.collectedCount !== undefined) note.collectedCount = res.collectedCount;
   if (res.commentCount !== null && res.commentCount !== undefined) note.commentCount = res.commentCount;
-  if (res.engageNum) note.engageCount = res.engageNum;
   note._countsSource = res.source;
   return res;
 }
