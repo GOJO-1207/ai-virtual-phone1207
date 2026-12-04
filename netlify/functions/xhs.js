@@ -478,7 +478,23 @@ async function fillInteractCounts(note, noteId) {
   if (!userId) return null;
   var res = null;
   var errs = [];
+  // 先走直连网页（免费，parsePage 本来就解 interactInfo）
   try {
+    var direct = await fetchDirect(noteId, "");
+    if (direct && (direct.likedCount || direct.collectedCount || direct.commentCount)) {
+      res = {
+        likedCount: direct.likedCount,
+        collectedCount: direct.collectedCount,
+        commentCount: direct.commentCount,
+        source: "direct",
+      };
+    } else {
+      errs.push("direct: 无互动数");
+    }
+  } catch (e) {
+    errs.push("direct: " + (e && e.message));
+  }
+  if (!res) try {
     res = await fetchAppV2Interact(userId, noteId);
     if (!res) errs.push("app_v2: 未命中");
   } catch (e) {
