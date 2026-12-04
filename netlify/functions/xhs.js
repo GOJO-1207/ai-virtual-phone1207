@@ -110,6 +110,11 @@ async function handleCard(event) {
         if (cmts && cmts.length > 0) note.comments = cmts;
       } catch (e) {}
     }
+    if (rid && API_KEY && !note.likedCount && !note.collectedCount) {
+      try {
+        await fillInteractCounts(note, rid);
+      } catch (e) {}
+    }
     if (note.type === "video" && !note.videoUrl && rid && API_KEY) {
       try {
         note.videoUrl = await fetchTikHubVideo(rid);
@@ -387,6 +392,108 @@ async function resolveNoteId(shareUrl) {
   return "";
 }
 
+// pgy 的笔记详情不带点赞/收藏/评论，要另外补。
+// 先试 app_v2 的「用户已发布笔记」列表（带 interact_info 三项都有），失败再退到 pgy 博主笔记（只有收藏与互动总数）。
+function toNum(v) {
+  if (typeof v === "number") return v;
+  if (!v) return 0;
+  var t = String(v).trim();
+  var m = t.match(/^([0-9]+(?:\.[0-9]+)?)(万|w|W)?$/);
+  if (!m) return parseInt(t, 10) || 0;
+  var n = parseFloat(m[1]);
+  return m[2] ? Math.round(n * 10000) : Math.round(n);
+}
+
+function pickNum(obj, keys) {
+  for (var i = 0; i < keys.length; i++) {
+    var v = obj[keys[i]];
+    if (v !== undefined && v !== null && v !== "") return toNum(v);
+  }
+  return null;
+}
+
+async function fetchAppV2Interact(userId, noteId) {
+  var cursor = "";
+  for (var page = 0; page < 3; page++) {
+    var u =
+      "https://api.tikhub.io/api/v1/xiaohongshu/app_v2/get_user_posted_notes?user_id=" +
+      encodeURIComponent(userId) +
+      (cursor ? "&cursor=" + encodeURIComponent(cursor) : "");
+    var r = await fetch(u, { headers: { Authorization: "Bearer " + API_KEY } });
+    if (!r.ok) throw new Error("posted_notes HTTP " + r.status);
+    var d = await r.json();
+    var dd = d && d.data && d.data.data;
+    var notes = (dd && (dd.notes || dd.items)) || [];
+    for (var i = 0; i < notes.length; i++) {
+      var n = notes[i] || {};
+      var id = n.note_id || n.id || n.noteId;
+      if (String(id) !== String(noteId)) continue;
+      var it = n.interact_info || n.interactInfo || {};
+      var liked = pickNum(it, ["liked_count", "likedCount"]) ?? pickNum(n, ["liked_count", "likedCount"]);
+      var coll = pickNum(it, ["collected_count", "collectedCount"]) ?? pickNum(n, ["collected_count", "collectedCount"]);
+      var cmt = pickNum(it, ["comment_count", "commentCount"]) ?? pickNum(n, ["comment_count", "commentCount"]);
+      if (liked === null && coll === null && cmt === null) return null;
+      return { likedCount: liked, collectedCount: coll, commentCount: cmt, source: "app_v2" };
+    }
+    var last = notes.length ? notes[notes.length - 1] || {} : null;
+    cursor = (last && (last.cursor || last.note_id)) || "";
+    if (!cursor) break;
+  }
+  return null;
+}
+
+async function fetchPgyBloggerInteract(userId, noteId) {
+  for (var page = 1; page <= 4; page++) {
+    var r = await fetch(
+      "https://api.tikhub.io/api/v1/xiaohongshu/pgy/get_blogger_notes",
+      {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + API_KEY,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ user_id: userId, page_number: page, page_size: 8 }),
+      }
+    );
+    if (!r.ok) throw new Error("blogger_notes HTTP " + r.status);
+    var d = await r.json();
+    var dd = d && d.data && d.data.data;
+    var list = (dd && (dd.noteList || dd.list || dd.notes)) || [];
+    if (!list.length) break;
+    for (var i = 0; i < list.length; i++) {
+      var item = list[i] || {};
+      var info = item.noteInfo || item;
+      var id = info.noteId || info.note_id || info.id;
+      if (String(id) !== String(noteId)) continue;
+      // 蒲公英只给「收藏」和「互动总数」，没有点赞/评论分项，这里只补能确定的。
+      var fav = pickNum(info, ["favNum", "fav_num", "collectedCount"]);
+      return { likedCount: null, collectedCount: fav, commentCount: null, engageNum: pickNum(info, ["engageNum", "engage_num"]), source: "pgy_blogger" };
+    }
+  }
+  return null;
+}
+
+async function fillInteractCounts(note, noteId) {
+  var userId = note.userId || "";
+  if (!userId) return null;
+  var res = null;
+  try {
+    res = await fetchAppV2Interact(userId, noteId);
+  } catch (e) {}
+  if (!res) {
+    try {
+      res = await fetchPgyBloggerInteract(userId, noteId);
+    } catch (e) {}
+  }
+  if (!res) return null;
+  if (res.likedCount !== null && res.likedCount !== undefined) note.likedCount = res.likedCount;
+  if (res.collectedCount !== null && res.collectedCount !== undefined) note.collectedCount = res.collectedCount;
+  if (res.commentCount !== null && res.commentCount !== undefined) note.commentCount = res.commentCount;
+  if (res.engageNum) note.engageCount = res.engageNum;
+  note._countsSource = res.source;
+  return res;
+}
+
 async function fetchPgyNote(noteId) {
   var r = await fetch(
     "https://api.tikhub.dev/api/v1/xiaohongshu/pgy/get_note_detail",
@@ -435,6 +542,7 @@ async function fetchPgyNote(noteId) {
     likedCount: n.likeNum || 0,
     commentCount: n.cmtNum || 0,
     collectedCount: n.favNum || 0,
+    userId: (n.userInfo && (n.userInfo.userId || n.userInfo.user_id || n.userInfo.userid)) || n.userId || "",
     comments: [],
     tags: [],
     type: videoUrl ? "video" : n.type === 2 ? "video" : "normal",
