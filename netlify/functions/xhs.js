@@ -75,7 +75,22 @@ async function handleCard(event) {
       if (tm) xsecToken = decodeURIComponent(tm[1]);
     }
 
-    // 短链只有 shareUrl 时先解析出 noteId（PGY 接口只吃 note_id）
+    // 短链只有 shareUrl 时先解析出 noteId（PGY 接口只吃 note_id），顺手把 xsec_token 也取回来
+    if (shareUrl && (!noteId || !xsecToken)) {
+      try {
+        var rr = await fetch(shareUrl, {
+          headers: { "User-Agent": UA },
+          redirect: "follow",
+        });
+        var finalUrl = rr.url || "";
+        var nm = finalUrl.match(/xiaohongshu\.com\/(?:explore|discovery\/item)\/([a-zA-Z0-9]+)/);
+        if (!noteId && nm) noteId = nm[1];
+        var tm = finalUrl.match(/xsec_token=([A-Za-z0-9_\-%=]+)/);
+        if (!xsecToken && tm) {
+          xsecToken = decodeURIComponent(tm[1]);
+        }
+      } catch (e) {}
+    }
     if (!noteId && shareUrl) {
       try {
         noteId = await resolveNoteId(shareUrl);
@@ -417,6 +432,27 @@ function pickNum(obj, keys) {
   return null;
 }
 
+// 带 xsec_token 的网页直连：有 token 时小红书会吐出完整 __INITIAL_STATE__（含 interactInfo），
+// 没有 token 只回一百多字节的空壳——这就是之前直连失败的原因。
+async function fetchDirectWithToken(noteId, xsecToken) {
+  if (!noteId || !xsecToken) return null;
+  var u =
+    "https://www.xiaohongshu.com/discovery/item/" +
+    noteId +
+    "?xsec_source=app_share&xsec_token=" +
+    xsecToken;
+  var r = await fetch(u, {
+    headers: {
+      "User-Agent": UA,
+      Accept: "text/html",
+      "Accept-Language": "zh-CN,zh;q=0.9",
+    },
+    redirect: "follow",
+  });
+  if (!r.ok) throw new Error("direct+token HTTP " + r.status);
+  return parsePage(await r.text(), noteId, r.url);
+}
+
 async function fetchWebV3Detail(noteId, xsecToken) {
   var u =
     "https://api.tikhub.io/api/v1/xiaohongshu/web_v3/fetch_note_detail?note_id=" +
@@ -447,10 +483,25 @@ async function fillInteractCounts(note, noteId, xsecToken) {
   }
   var res = null;
   try {
-    res = await fetchWebV3Detail(noteId, xsecToken);
-    if (!res) note._countsError = "web_v3: 无 interact_info";
+    var direct = await fetchDirectWithToken(noteId, xsecToken);
+    if (direct && (direct.likedCount || direct.collectedCount || direct.commentCount)) {
+      res = {
+        likedCount: direct.likedCount,
+        collectedCount: direct.collectedCount,
+        commentCount: direct.commentCount,
+        source: "direct+token",
+      };
+    } else {
+      note._countsError = "direct+token: 无互动数";
+    }
   } catch (e) {
-    note._countsError = "web_v3: " + (e && e.message);
+    note._countsError = "direct+token: " + (e && e.message);
+  }
+  if (!res) try {
+    res = await fetchWebV3Detail(noteId, xsecToken);
+    if (!res) note._countsError = ((note._countsError || "") + " | web_v3: 无 interact_info");
+  } catch (e) {
+    note._countsError = ((note._countsError || "") + " | web_v3: " + (e && e.message));
   }
   if (!res) return null;
   if (res.likedCount !== null && res.likedCount !== undefined) note.likedCount = res.likedCount;
