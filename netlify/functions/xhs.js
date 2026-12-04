@@ -504,9 +504,13 @@ async function fillInteractCounts(note, noteId, xsecToken) {
     note._countsError = ((note._countsError || "") + " | web_v3: " + (e && e.message));
   }
   if (!res) return null;
-  if (res.likedCount !== null && res.likedCount !== undefined) note.likedCount = res.likedCount;
-  if (res.collectedCount !== null && res.collectedCount !== undefined) note.collectedCount = res.collectedCount;
-  if (res.commentCount !== null && res.commentCount !== undefined) note.commentCount = res.commentCount;
+  // 页面里是字符串，统一转数字；小红书对未登录访客不给收藏数（空串），这种就保留原值不覆盖。
+  var liked = toNum(res.likedCount);
+  var collected = toNum(res.collectedCount);
+  var comments = toNum(res.commentCount);
+  if (liked > 0) note.likedCount = liked;
+  if (collected > 0) note.collectedCount = collected;
+  if (comments > 0) note.commentCount = comments;
   note._countsSource = res.source;
   return res;
 }
