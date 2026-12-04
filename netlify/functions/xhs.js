@@ -477,14 +477,22 @@ async function fillInteractCounts(note, noteId) {
   var userId = note.userId || "";
   if (!userId) return null;
   var res = null;
+  var errs = [];
   try {
     res = await fetchAppV2Interact(userId, noteId);
-  } catch (e) {}
+    if (!res) errs.push("app_v2: 未命中");
+  } catch (e) {
+    errs.push("app_v2: " + (e && e.message));
+  }
   if (!res) {
     try {
       res = await fetchPgyBloggerInteract(userId, noteId);
-    } catch (e) {}
+      if (!res) errs.push("pgy_blogger: 未命中");
+    } catch (e) {
+      errs.push("pgy_blogger: " + (e && e.message));
+    }
   }
+  note._countsError = errs.join(" | ");
   if (!res) return null;
   if (res.likedCount !== null && res.likedCount !== undefined) note.likedCount = res.likedCount;
   if (res.collectedCount !== null && res.collectedCount !== undefined) note.collectedCount = res.collectedCount;
